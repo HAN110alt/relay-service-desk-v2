@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay 内部服务台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app" v-cloak>
+  <div v-if="!authReady" class="loading-screen">正在加载...</div>
+
+  <div v-else-if="!user" class="login-screen">
+    <div class="login-card">
+      <div class="brand-mark">R</div>
+      <h1>Relay 内部服务台</h1>
+      <p class="muted">仓储、财务和客服提交问题；客服接单、办结；管理员可重开和查看审计。</p>
+
+      <div class="demo-accounts">
+        <button type="button" v-for="account in demoAccounts" :key="account.username"
+                :class="{ selected: loginForm.username === account.username }"
+                @click="fillAccount(account.username)">
+          <strong>{{ account.label }}</strong>
+          <span>{{ account.username }}</span>
+          <small>{{ account.hint }}</small>
+        </button>
+      </div>
+
+      <form @submit.prevent="login" class="login-form">
+        <label>用户名<input v-model.trim="loginForm.username" autocomplete="username" placeholder="例如 requester"></label>
+        <label>密码<input v-model="loginForm.password" type="password" autocomplete="current-password" placeholder="demo1234"></label>
+        <button type="submit" class="primary" :disabled="loggingIn">{{ loggingIn ? '登录中...' : '登录' }}</button>
+      </form>
+      <p class="error" v-if="loginError">{{ loginError }}</p>
+      <p class="login-note">演示密码统一为 <code>demo1234</code>，仅用于本地演示。</p>
+    </div>
+  </div>
+
+  <div v-else class="app-shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">RELAY / SERVICE DESK</div>
+        <h1>Relay 内部服务台</h1>
+      </div>
+      <div class="user-box">
+        <div class="user-name">{{ user.displayName }}</div>
+        <div class="user-role">{{ roleLabel(user.role) }}</div>
+        <button type="button" class="ghost" @click="logout">退出</button>
+      </div>
+    </header>
+
+    <div class="error-banner" v-if="error">{{ error }}</div>
+
+    <section class="stats">
+      <div class="stat"><div class="stat-value">{{ stats.total }}</div><div class="stat-label">全部工单</div></div>
+      <div class="stat waiting"><div class="stat-value">{{ stats.waiting }}</div><div class="stat-label">待接单</div></div>
+      <div class="stat progress"><div class="stat-value">{{ stats.inProgress }}</div><div class="stat-label">处理中</div></div>
+      <div class="stat done"><div class="stat-value">{{ stats.resolved }}</div><div class="stat-label">已办结</div></div>
+    </section>
+
+    <section class="panel">
+      <div class="toolbar">
+        <div class="filters">
+          <select v-model="filters.stage" @change="applyFilters">
+            <option value="">全部状态</option>
+            <option value="0">待接单</option>
+            <option value="1">处理中</option>
+            <option value="2">已办结</option>
+          </select>
+          <select v-model="filters.team" @change="applyFilters">
+            <option value="">全部部门</option>
+            <option value="仓储">仓储</option>
+            <option value="财务">财务</option>
+            <option value="客服">客服</option>
+          </select>
+          <select v-model="filters.priority" @change="applyFilters">
+            <option value="">全部优先级</option>
+            <option value="high">高</option>
+            <option value="normal">普通</option>
+            <option value="low">低</option>
+          </select>
+          <label class="check" v-if="isAgent">
+            <input type="checkbox" v-model="filters.mine" @change="applyFilters"> 只看我负责的
+          </label>
+          <input v-model.trim="filters.q" @keyup.enter="applyFilters" placeholder="搜索标题或描述">
+          <button type="button" @click="applyFilters">搜索</button>
+          <button type="button" class="ghost" @click="resetFilters">重置</button>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary" @click="openCreate">新建工单</button>
+          <button type="button" class="ghost" v-if="isAgent" @click="exportCsv">导出 CSV</button>
+          <button type="button" class="ghost" v-if="isAdmin" @click="loadAudit(1)">全局审计</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="tickets">
+          <thead>
+            <tr>
+              <th>ID</th><th>标题</th><th>部门</th><th>优先级</th><th>状态</th><th>负责人</th><th>更新时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loadingTickets"><td colspan="7" class="empty">加载中...</td></tr>
+            <tr v-for="ticket in tickets" :key="ticket.id" @click="openDetail(ticket)" class="ticket-row">
+              <td class="mono">#{{ ticket.id }}</td>
+              <td class="title-cell">{{ ticket.title }}</td>
+              <td>{{ ticket.team }}</td>
+              <td><span class="badge priority" :class="ticket.priority">{{ priorityLabel(ticket.priority) }}</span></td>
+              <td><span class="badge" :class="statusClass(ticket.stage)">{{ stageLabel(ticket.stage) }}</span></td>
+              <td>{{ ticket.assigneeName || '未接单' }}</td>
+              <td>{{ formatTime(ticket.updatedAt) }}</td>
+            </tr>
+            <tr v-if="!loadingTickets && !tickets.length"><td colspan="7" class="empty">没有符合条件的工单</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="pager" v-if="total > pageSize">
+        <button type="button" :disabled="page <= 1" @click="changePage(-1)">上一页</button>
+        <span>第 {{ page }} / {{ pageCount }} 页，共 {{ total }} 条</span>
+        <button type="button" :disabled="page >= pageCount" @click="changePage(1)">下一页</button>
+      </div>
+    </section>
+
+    <section class="panel knowledge-panel">
+      <div class="section-head">
+        <div>
+          <h2>知识库检索</h2>
+          <p class="note">按问题里是否包含完整关键词匹配原文；不是向量检索。</p>
+        </div>
+        <div class="search-row">
+          <input v-model.trim="knowledgeQuery" @keyup.enter="loadKnowledge" placeholder="例如：库存、发票、打印机">
+          <button type="button" @click="loadKnowledge">检索</button>
+        </div>
+      </div>
+      <div class="article-list" v-if="articles.length">
+        <article v-for="article in articles" :key="article.code">
+          <span class="code">{{ article.code }}</span>
+          <div><strong>{{ article.keyword }}</strong><p>{{ article.advice }}</p></div>
+        </article>
+      </div>
+      <p class="empty" v-else-if="knowledgeSearched">没有命中，转人工处理。</p>
+    </section>
+
+    <footer>
+      <span>本地演示 · 仅绑定本机 · 合成数据</span>
+      <span>演示账号：requester / agent1 / agent2 / admin · 密码 demo1234</span>
+    </footer>
+
+    <!-- 新建工单 -->
+    <div class="modal-backdrop" v-if="showCreate" @click.self="showCreate = false">
+      <div class="modal">
+        <div class="modal-head">
+          <h2>新建工单</h2>
+          <button type="button" class="ghost" @click="showCreate = false">关闭</button>
+        </div>
+        <form class="form" @submit.prevent="createTicket">
+          <label>标题
+            <input v-model.trim="newTicket.title" @input="regenerateKey" maxlength="120" placeholder="4-120 个字符">
+          </label>
+          <label>描述
+            <textarea v-model.trim="newTicket.description" @input="regenerateKey" rows="4" maxlength="2000" placeholder="发生了什么、影响范围、期望结果"></textarea>
+          </label>
+          <div class="form-row">
+            <label>部门
+              <select v-model="newTicket.team" @change="regenerateKey">
+                <option value="仓储">仓储</option>
+                <option value="财务">财务</option>
+                <option value="客服">客服</option>
+              </select>
+            </label>
+            <label>优先级
+              <select v-model="newTicket.priority" @change="regenerateKey">
+                <option value="high">高</option>
+                <option value="normal">普通</option>
+                <option value="low">低</option>
+              </select>
+            </label>
+          </div>
+          <p class="error" v-if="createError">{{ createError }}</p>
+          <div class="modal-actions">
+            <button type="button" class="ghost" @click="showCreate = false">取消</button>
+            <button type="submit" class="primary" :disabled="creating">{{ creating ? '提交中...' : '提交' }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 工单详情 -->
+    <div class="modal-backdrop" v-if="showDetail && selected" @click.self="closeDetail">
+      <div class="modal detail-modal">
+        <div class="modal-head">
+          <div>
+            <div class="eyebrow">TICKET #{{ selected.id }}</div>
+            <h2>{{ selected.title }}</h2>
+          </div>
+          <button type="button" class="ghost" @click="closeDetail">关闭</button>
+        </div>
+
+        <div class="meta-row">
+          <span class="badge" :class="statusClass(selected.stage)">{{ stageLabel(selected.stage) }}</span>
+          <span class="badge priority" :class="selected.priority">{{ priorityLabel(selected.priority) }}</span>
+          <span>部门：{{ selected.team }}</span>
+          <span>负责人：{{ selected.assigneeName || '未接单' }}</span>
+          <span>版本：{{ selected.version }}</span>
+        </div>
+        <p class="description">{{ selected.description || '（没有填写描述）' }}</p>
+        <p class="submeta">创建人：{{ selected.createdByName }} · 创建时间：{{ formatTime(selected.createdAt) }} · 更新时间：{{ formatTime(selected.updatedAt) }}</p>
+
+        <div class="detail-actions" v-if="hasActions">
+          <button type="button" class="primary" v-if="canAct('claim')" :disabled="acting" @click="act('claim')">接单</button>
+          <button type="button" class="primary" v-if="canAct('resolve')" :disabled="acting" @click="act('resolve')">办结</button>
+          <button type="button" class="ghost" v-if="canAct('reopen')" :disabled="acting" @click="act('reopen')">重开</button>
+        </div>
+        <p class="error" v-if="detailError">{{ detailError }}</p>
+
+        <h3>处理记录</h3>
+        <div class="timeline" v-if="events.length">
+          <div class="timeline-item" v-for="event in events" :key="event.id">
+            <div class="timeline-dot"></div>
+            <div>
+              <div><strong>{{ event.actorName }}</strong> {{ actionLabel(event.action) }}
+                <span class="muted" v-if="event.fromStage !== null"> · {{ stageLabel(event.fromStage) }} → {{ stageLabel(event.toStage) }}</span>
+              </div>
+              <div class="muted">{{ formatTime(event.createdAt) }} · 版本 {{ event.versionBefore ?? '-' }} → {{ event.versionAfter ?? '-' }} · {{ event.detail }}</div>
+            </div>
+          </div>
+        </div>
+        <p class="empty" v-else>暂无处理记录</p>
+      </div>
+    </div>
+
+    <!-- 全局审计 -->
+    <div class="modal-backdrop" v-if="showAudit" @click.self="showAudit = false">
+      <div class="modal audit-modal">
+        <div class="modal-head">
+          <h2>全局审计</h2>
+          <button type="button" class="ghost" @click="showAudit = false">关闭</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ID</th><th>工单</th><th>操作人</th><th>动作</th><th>状态变化</th><th>时间</th></tr></thead>
+            <tbody>
+              <tr v-for="item in audit.items" :key="item.id">
+                <td>{{ item.id }}</td>
+                <td>#{{ item.ticketId }} {{ item.ticketTitle }}</td>
+                <td>{{ item.actorName }}</td>
+                <td>{{ actionLabel(item.action) }}</td>
+                <td>
+                  <template v-if="item.fromStage !== null">{{ stageLabel(item.fromStage) }} → {{ stageLabel(item.toStage) }}</template>
+                  <template v-else>创建</template>
+                </td>
+                <td>{{ formatTime(item.createdAt) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="pager" v-if="audit.total > audit.pageSize">
+          <button type="button" :disabled="audit.page <= 1" @click="loadAudit(audit.page - 1)">上一页</button>
+          <span>第 {{ audit.page }} / {{ Math.ceil(audit.total / audit.pageSize) }} 页，共 {{ audit.total }} 条</span>
+          <button type="button" :disabled="audit.page * audit.pageSize >= audit.total" @click="loadAudit(audit.page + 1)">下一页</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="/vendor/vue.global.prod.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

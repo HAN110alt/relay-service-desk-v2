@@ -1,0 +1,8 @@
+bin/
+obj/
+*.db*
+.env
+.vs/
+*.user
+node_modules/
+publish/
